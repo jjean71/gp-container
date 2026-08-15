@@ -1,0 +1,97 @@
+name: Build container image
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/jjean71/gp-container
+  BASE_IMAGE: jrottenberg/ffmpeg:latest
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull base image and record digest
+        id: base
+        shell: bash
+        run: |
+          docker pull "$BASE_IMAGE"
+          digest="$(docker image inspect "$BASE_IMAGE" --format '{{index .RepoDigests 0}}' | cut -d@ -f2)"
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Build candidate
+        shell: bash
+        run: |
+          docker build \
+            --pull \
+            --no-cache \
+            --label "org.opencontainers.image.base.digest=${{ steps.base.outputs.digest }}" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --tag "$IMAGE:candidate" \
+            .
+
+      - name: Smoke test candidate
+        shell: bash
+        run: |
+          docker run --rm --entrypoint /bin/sh "$IMAGE:candidate" -c '
+            set -eu
+            ffmpeg -version | head -1
+            python3 --version
+            curl --version | head -1
+            python3 -c "import urllib.request; urllib.request.urlopen(\"https://www.bbc.co.uk\", timeout=30).read(1)"
+          '
+
+      - name: Compare with published image
+        id: compare
+        shell: bash
+        run: |
+          fingerprint() {
+            image="$1"
+            base="$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}')"
+            packages="$(docker run --rm --entrypoint /bin/sh "$image" -c "dpkg-query -W -f='\${Package}=\${Version}\n' python3 curl ca-certificates | sort")"
+            ffmpeg="$(docker run --rm --entrypoint /bin/sh "$image" -c 'ffmpeg -version | head -1')"
+            printf '%s\n%s\n%s\n' "$base" "$packages" "$ffmpeg" | sha256sum | cut -d' ' -f1
+          }
+
+          candidate="$(fingerprint "$IMAGE:candidate")"
+
+          if docker pull "$IMAGE:latest"; then
+            current="$(fingerprint "$IMAGE:latest")"
+          else
+            current="missing"
+          fi
+
+          if [ "$candidate" = "$current" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "No relevant image change detected."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Relevant image change detected."
+          fi
+
+      - name: Publish candidate and latest
+        if: steps.compare.outputs.publish == 'true'
+        shell: bash
+        run: |
+          docker push "$IMAGE:candidate"
+          docker tag "$IMAGE:candidate" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
